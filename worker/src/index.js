@@ -95,8 +95,37 @@ async function visitorHash(salt, ip, ua, host) {
 
 const respond = status => new Response(null, { status });
 
+const flagOf = country =>
+  /^[A-Z]{2}$/.test(country || '') ? String.fromCodePoint(...[...country].map(char => 0x1f1a5 + char.charCodeAt(0))) : '🌍';
+
+// Sends one Telegram message per visitor per day (not per page), skipping the owner's own visits.
+// Needs the TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID secrets; without them it does nothing.
+async function notifyVisit(env, visit) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
+  const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM pageviews WHERE visitor = ?1 AND day = ?2')
+    .bind(visit.visitor, visit.day)
+    .first();
+  if (!row || row.n !== 1) return;
+
+  const place = [visit.city, visit.country].filter(Boolean).join(', ') || 'неизвестно';
+  const lines = [
+    `👀 Новый визит на сайт`,
+    `${flagOf(visit.country)} ${place}`,
+    `💻 ${visit.device} · ${visit.os} · ${visit.browser}${visit.lang ? ` · ${visit.lang}` : ''}`,
+    `📄 Вход: ${visit.screen}`
+  ];
+  if (visit.source) lines.push(`🏷 Источник: ${visit.source}`);
+  else if (visit.referrer) lines.push(`↩️ Откуда: ${visit.referrer}`);
+
+  await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: lines.join('\n'), disable_web_page_preview: true })
+  });
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, execution) {
     if (request.method !== 'POST') return respond(405);
 
     const allowedOrigins = (env.ALLOWED_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean);
@@ -147,7 +176,18 @@ export default {
     const cf = request.cf || {};
     const path = text(ctx.path, 120) || '/';
 
-    await env.DB.batch([
+    const isMe = body.me === 1;
+    const country = text(cf.country, 2);
+    const city = text(cf.city, 80);
+    const device = deviceOf(ua, ctx.touch);
+    const browser = browserOf(ua);
+    const os = osOf(ua);
+    const lang = text(ctx.lang, 8);
+    const screen = text(ctx.screen, 200) || path;
+    const referrer = text(ctx.ref, 200);
+    const source = text(ctx.src, 60);
+
+    const [pageviewResult] = await env.DB.batch([
       env.DB.prepare(`INSERT OR IGNORE INTO pageviews
         (page_id, visitor, day, started_at, path, entry_screen, referrer, source, medium, campaign,
          nav_type, country, city, device, browser, os, lang, viewport, is_me, touch, pointer, dpr, zoom)
@@ -157,20 +197,20 @@ export default {
         day,
         serverNow - clientNow,
         path,
-        text(ctx.screen, 200) || path,
-        text(ctx.ref, 200),
-        text(ctx.src, 60),
+        screen,
+        referrer,
+        source,
         text(ctx.medium, 60),
         text(ctx.campaign, 60),
         text(ctx.nav, 16),
-        text(cf.country, 2),
-        text(cf.city, 80),
-        deviceOf(ua, ctx.touch),
-        browserOf(ua),
-        osOf(ua),
-        text(ctx.lang, 8),
+        country,
+        city,
+        device,
+        browser,
+        os,
+        lang,
         integer(ctx.vw, 10000),
-        body.me === 1 ? 1 : 0,
+        isMe ? 1 : 0,
         ctx.touch === 1 ? 1 : ctx.touch === 0 ? 0 : null,
         ctx.pointer === 'fine' || ctx.pointer === 'coarse' ? ctx.pointer : null,
         ratio(ctx.dpr),
@@ -184,6 +224,12 @@ export default {
           json_extract(e.value, '$.label'), json_extract(e.value, '$.value'), json_extract(e.value, '$.props')
         FROM json_each(?2) AS e`).bind(pageId, JSON.stringify(events))
     ]);
+
+    if (!isMe && (pageviewResult.meta.changes ?? 0) === 1) {
+      execution.waitUntil(
+        notifyVisit(env, { visitor, day, country, city, device, browser, os, lang, screen, referrer, source }).catch(() => {})
+      );
+    }
 
     return respond(204);
   }
